@@ -1,0 +1,5 @@
+kind: BUG FIXES
+body: Prevent the AgentToken controller from modifying or deleting an existing Kubernetes Secret it does not control
+time: 2026-12-03T10:29:44.36663-08:00
+custom:
+    PR: "726"
