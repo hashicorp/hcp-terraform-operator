@@ -271,6 +271,12 @@ func (r *AgentTokenReconciler) createToken(ctx context.Context, t *agentTokenIns
 		Namespace: t.instance.Namespace,
 		Name:      t.instance.Spec.SecretName,
 	}
+	// Refuse before any HCP Terraform side effect
+	if err := r.preflightSecret(ctx, t); err != nil {
+		t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("refusing to write to secret=%q namespace=%q", nn.Name, nn.Namespace))
+		r.Recorder.Event(&t.instance, corev1.EventTypeWarning, "SecretOwnership", err.Error())
+		return err
+	}
 	t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("creating a new agent token %q", name))
 	at, err := t.tfClient.Client.AgentTokens.Create(ctx, t.instance.Status.AgentPool.ID, tfc.AgentTokenCreateOptions{
 		Description: &name,
@@ -280,29 +286,14 @@ func (r *AgentTokenReconciler) createToken(ctx context.Context, t *agentTokenIns
 		return err
 	}
 	t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("successfully created a new agent token %q %q", name, at.ID))
-	s := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: t.instance.Namespace,
-			Name:      t.instance.Spec.SecretName,
-		},
-	}
-	_, err = controllerutil.CreateOrPatch(ctx, r.Client, s, func() error {
-		if err := controllerutil.SetControllerReference(&t.instance, s, r.Scheme); err != nil {
-			t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("failed to set controller reference to secret=%q namespace=%q", nn.Name, nn.Namespace))
-			return err
-		}
-		s.Annotations = map[string]string{
-			"app.terraform.io/agent-pool-id":   t.instance.Status.AgentPool.ID,
-			"app.terraform.io/agent-pool-name": t.instance.Status.AgentPool.Name,
-		}
-		if s.Data == nil {
-			s.Data = make(map[string][]byte)
-		}
-		s.Data[at.Description] = []byte(at.Token)
-		return nil
-	})
-	if err != nil {
+	if err := r.writeTokenToSecret(ctx, t, at.Description, at.Token); err != nil {
 		t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("unable to create key=%q in secret=%q namespace=%q", name, nn.Name, nn.Namespace))
+		r.Recorder.Event(&t.instance, corev1.EventTypeWarning, "SecretWrite", err.Error())
+		// Roll back so the new token is not left live and untracked.
+		if derr := t.tfClient.Client.AgentTokens.Delete(ctx, at.ID); derr != nil && derr != tfc.ErrResourceNotFound {
+			t.log.Error(derr, "Reconcile Agent Token", "msg", fmt.Sprintf("failed to roll back agent token %q, delete it manually", at.ID))
+			r.Recorder.Eventf(&t.instance, corev1.EventTypeWarning, "ReconcileAgentToken", "Failed to roll back agent token %s, delete it manually", at.ID)
+		}
 		return err
 	}
 	t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("successfully created key=%q in secret=%q namespace=%q", name, nn.Name, nn.Namespace))
@@ -339,8 +330,13 @@ func (r *AgentTokenReconciler) removeToken(ctx context.Context, t *agentTokenIns
 				t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("failed to get secret=%q namespace=%q", nn.Name, nn.Namespace))
 				return err
 			}
-			//
-			patch := client.MergeFrom(s.DeepCopy())
+			if !metav1.IsControlledBy(s, &t.instance) {
+				t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("secret=%q namespace=%q is not controlled by this AgentToken, leaving it untouched", nn.Name, nn.Namespace))
+				t.instance.Status.AgentTokens = slice.RemoveFromSlice(t.instance.Status.AgentTokens, i)
+				return nil
+			}
+			// The optimistic lock fails the patch if the Secret changed after the ownership check
+			patch := client.MergeFromWithOptions(s.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			delete(s.Data, token.Name)
 			if err := r.Client.Patch(ctx, s, patch); err != nil {
 				t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("unable to remove key=%q in secret=%q namespace=%q", token.Name, nn.Name, nn.Namespace))
@@ -351,7 +347,6 @@ func (r *AgentTokenReconciler) removeToken(ctx context.Context, t *agentTokenIns
 			return nil
 		}
 	}
-
 	return nil
 }
 
@@ -417,4 +412,70 @@ func (r *AgentTokenReconciler) reconcileToken(ctx context.Context, t *agentToken
 	t.instance.Status.ObservedGeneration = t.instance.Generation
 
 	return r.Status().Update(ctx, &t.instance)
+}
+
+// checkSecretOwnership returns nil only if the Secret is controlled by the owner AgentToken
+func checkSecretOwnership(owner *appv1alpha2.AgentToken, s *corev1.Secret) error {
+	if metav1.IsControlledBy(s, owner) {
+		return nil
+	}
+	if ref := metav1.GetControllerOf(s); ref != nil {
+		return fmt.Errorf("secret %q is controlled by %s %q, not by this AgentToken", s.Name, ref.Kind, ref.Name)
+	}
+	return fmt.Errorf("secret %q already exists and is not managed by this AgentToken", s.Name)
+}
+
+// preflightSecret rejects an existing Secret that this AgentToken does not control, before any token is created
+func (r *AgentTokenReconciler) preflightSecret(ctx context.Context, t *agentTokenInstance) error {
+	s := &corev1.Secret{}
+	nn := types.NamespacedName{Namespace: t.instance.Namespace, Name: t.instance.Spec.SecretName}
+	if err := r.Client.Get(ctx, nn, s); err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	return checkSecretOwnership(&t.instance, s)
+}
+
+// writeTokenToSecret saves a token in the Secret, only if the Secret is new or controlled by this AgentToken
+func (r *AgentTokenReconciler) writeTokenToSecret(ctx context.Context, t *agentTokenInstance, key, token string) error {
+	nn := types.NamespacedName{Namespace: t.instance.Namespace, Name: t.instance.Spec.SecretName}
+
+	s := &corev1.Secret{}
+	exists := true
+	if err := r.Client.Get(ctx, nn, s); err != nil {
+		if !kerrors.IsNotFound(err) {
+			return err
+		}
+		exists = false
+		s = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: nn.Namespace, Name: nn.Name}}
+	}
+
+	if exists {
+		if err := checkSecretOwnership(&t.instance, s); err != nil {
+			return err
+		}
+	}
+
+	if err := controllerutil.SetControllerReference(&t.instance, s, r.Scheme); err != nil {
+		return err
+	}
+
+	// Merge, do not replace, so other annotations survive.
+	if s.Annotations == nil {
+		s.Annotations = make(map[string]string)
+	}
+	s.Annotations["app.terraform.io/agent-pool-id"] = t.instance.Status.AgentPool.ID
+	s.Annotations["app.terraform.io/agent-pool-name"] = t.instance.Status.AgentPool.Name
+
+	if s.Data == nil {
+		s.Data = make(map[string][]byte)
+	}
+	s.Data[key] = []byte(token)
+
+	if !exists {
+		return r.Client.Create(ctx, s) // AlreadyExists if another writer won the race
+	}
+	return r.Client.Update(ctx, s) // Conflict if the Secret changed since Get
 }

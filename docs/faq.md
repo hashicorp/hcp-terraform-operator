@@ -215,7 +215,7 @@
 
 - **Where can I find Agent tokens?**
 
-  Agent tokens are sensitive and will be stored in a Kubernetes Secret. The tokens will be saved in the Secret referenced by `spec.secretName`. The Secret can either already exist or be created by the controller if it doesn't. We strongly recommend using a unique name for this Secret to avoid data loss or unintentional overwrites.
+  Agent tokens are sensitive and will be stored in a Kubernetes Secret. The tokens will be saved in the Secret referenced by `spec.secretName`. The controller creates the Secret if it doesn't exist. It won't change an existing Secret that it didn't create for this AgentToken, so use a Secret name that doesn't exist yet. We strongly recommend using a unique name for this Secret to avoid data loss or unintentional overwrites.
 
 ## Module Controller
 

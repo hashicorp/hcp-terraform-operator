@@ -6,7 +6,9 @@ The `AgentToken` controller allows managing tokens in arbitrary agent pools. The
 
 The `merge` policy can be especially useful in multicluster environments, where the operator runs in different clusters and each instance manages its own tokens.
 
-## Agent Token Custom Resorce
+The controller creates the Secret if it doesn't exist. It won't change an existing Secret that it didn't create for this AgentToken, so use a Secret name that doesn't exist yet.
+
+## Agent Token Custom Resource
 
 Below is a basic example of an `AgentToken` Custom Resource:
 
