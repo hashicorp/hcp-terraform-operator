@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/go-logr/logr"
 	tfc "github.com/hashicorp/go-tfe"
@@ -18,7 +19,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -29,6 +32,13 @@ import (
 	"github.com/hashicorp/hcp-terraform-operator/internal/pointer"
 	"github.com/hashicorp/hcp-terraform-operator/internal/slice"
 	"github.com/hashicorp/hcp-terraform-operator/version"
+)
+
+const (
+	// rollbackTimeout is the total time allowed for deleting a token after a failed Secret write
+	rollbackTimeout = 30 * time.Second
+	// rollbackAttempts is the number of times the token deletion is tried.
+	rollbackAttempts = 4
 )
 
 // AgentTokenReconciler reconciles a AgentToken object
@@ -290,7 +300,7 @@ func (r *AgentTokenReconciler) createToken(ctx context.Context, t *agentTokenIns
 		t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("unable to create key=%q in secret=%q namespace=%q", name, nn.Name, nn.Namespace))
 		r.Recorder.Event(&t.instance, corev1.EventTypeWarning, "SecretWrite", err.Error())
 		// Roll back so the new token is not left live and untracked.
-		if derr := t.tfClient.Client.AgentTokens.Delete(ctx, at.ID); derr != nil && derr != tfc.ErrResourceNotFound {
+		if derr := r.rollbackToken(ctx, t, at.ID); derr != nil {
 			t.log.Error(derr, "Reconcile Agent Token", "msg", fmt.Sprintf("failed to roll back agent token %q, delete it manually", at.ID))
 			r.Recorder.Eventf(&t.instance, corev1.EventTypeWarning, "ReconcileAgentToken", "Failed to roll back agent token %s, delete it manually", at.ID)
 		}
@@ -306,6 +316,21 @@ func (r *AgentTokenReconciler) createToken(ctx context.Context, t *agentTokenIns
 	})
 
 	return nil
+}
+
+// rollbackToken deletes a just-created token, retrying with its own timeout so a cancelled reconcile context cannot block cleanup
+func (r *AgentTokenReconciler) rollbackToken(ctx context.Context, t *agentTokenInstance, id string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+
+	backoff := wait.Backoff{Steps: rollbackAttempts, Duration: time.Second, Factor: 2}
+	return retry.OnError(backoff, func(error) bool { return true }, func() error {
+		err := t.tfClient.Client.AgentTokens.Delete(ctx, id)
+		if err == tfc.ErrResourceNotFound {
+			return nil
+		}
+		return err
+	})
 }
 
 func (r *AgentTokenReconciler) removeToken(ctx context.Context, t *agentTokenInstance, id string) error {
