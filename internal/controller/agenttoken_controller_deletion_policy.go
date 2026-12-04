@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -38,7 +39,11 @@ func (r *AgentTokenReconciler) deleteAgentToken(ctx context.Context, t *agentTok
 			t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("failed to get secret=%q namespace=%q", nn.Name, nn.Namespace))
 			return err
 		}
-		patch := client.MergeFrom(s.DeepCopy())
+		if !metav1.IsControlledBy(s, &t.instance) {
+			t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("secret=%q namespace=%q is not controlled by this AgentToken, leaving it untouched", nn.Name, nn.Namespace))
+			return r.removeFinalizer(ctx, t)
+		}
+		patch := client.MergeFromWithOptions(s.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		if err := controllerutil.RemoveControllerReference(&t.instance, s, r.Scheme); err != nil {
 			t.log.Error(err, "Reconcile Agent Token", "msg", fmt.Sprintf("failed to remove controller reference from secret=%q namespace=%q", nn.Name, nn.Namespace))
 			return err

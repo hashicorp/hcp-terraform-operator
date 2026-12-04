@@ -1,0 +1,5 @@
+kind: DEPENDENCIES
+body: Bump Go to 1.26.11 and update `golang.org/x/net` and `golang.org/x/text` to fix reported vulnerabilities
+time: 2026-12-03T10:30:08.588513-08:00
+custom:
+    PR: "726"
