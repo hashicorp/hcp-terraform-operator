@@ -20,8 +20,8 @@ import (
 func (r *AgentTokenReconciler) deleteAgentToken(ctx context.Context, t *agentTokenInstance) error {
 	t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("deletion policy is %s", t.instance.Spec.DeletionPolicy))
 
-	if t.instance.Status.AgentPool == nil && t.instance.Status.AgentPool.ID == "" {
-		t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("Agent Pool ID is not set, remove finalizer %s", agentPoolFinalizer))
+	if t.instance.Status.AgentPool == nil || t.instance.Status.AgentPool.ID == "" {
+		t.log.Info("Reconcile Agent Token", "msg", fmt.Sprintf("Agent Pool ID is not set, remove finalizer %s", agentTokenFinalizer))
 		return r.removeFinalizer(ctx, t)
 	}
 
